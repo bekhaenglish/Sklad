@@ -1,0 +1,1516 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<meta name="theme-color" content="#0e7c66" />
+<title>СКЛАД·АИ — учёт заказов</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body, #root { margin: 0; padding: 0; min-height: 100vh; }
+  body { background: #f6f7f9; }
+  #boot { padding: 60px 20px; text-align: center; color: #7c828f; font-family: system-ui, sans-serif; }
+</style>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+</head>
+<body>
+<div id="root"><div id="boot">Загрузка приложения…</div></div>
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useRef } = React;
+
+// ─────────────────────────────────────────────────────────────
+// СКЛАД·АИ — учёт заказов, накладные и остатки (этап 1)
+// Кидаешь заказ текстом/скриншотом → распознавание → накладная → учёт
+// ─────────────────────────────────────────────────────────────
+
+const STORAGE_KEY = "warehouse-data-v1";
+const SETTINGS_KEY = "sklad-ai-settings-v1";
+
+const SEED = {
+  catalog: [
+    { id: "p1", name: "Кока-Кола 0.5л", unit: "шт", price: 8.0, cost: 6.0, stock: 120 },
+    { id: "p2", name: "Хлеб тандырный", unit: "шт", price: 4.5, cost: 3.0, stock: 80 },
+    { id: "p3", name: "Молоко 1л", unit: "шт", price: 9.0, cost: 6.5, stock: 60 },
+    { id: "p4", name: "Рис Лазер", unit: "кг", price: 14.0, cost: 10.0, stock: 200 },
+    { id: "p5", name: "Масло подсолнечное 1л", unit: "шт", price: 22.0, cost: 17.0, stock: 45 },
+  ],
+  invoices: [],
+  movements: [],
+  counter: 1,
+  clients: {},
+};
+
+const uid = () => Math.random().toString(36).slice(2, 10);
+const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+const money = (n) =>
+  new Intl.NumberFormat("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(
+    Number(n) || 0
+  );
+const normalize = (s) =>
+  (s || "")
+    .toLowerCase()
+    .replace(/[.,()«»"']/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+// Ключ покупателя для запоминания индивидуальных цен
+const custKey = (s) => normalize(s);
+
+// Похожесть названий (коэффициент Дайса по биграммам) — ловит
+// вариации: пончики / пончик / понч → один товар
+function bigrams(s) {
+  const r = [];
+  for (let i = 0; i < s.length - 1; i++) r.push(s.slice(i, i + 2));
+  return r;
+}
+function similarity(a, b) {
+  a = normalize(a);
+  b = normalize(b);
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  if (a.length >= 3 && b.length >= 3 && (a.includes(b) || b.includes(a))) return 0.9;
+  const A = bigrams(a);
+  const B = bigrams(b);
+  if (!A.length || !B.length) return 0;
+  const map = {};
+  A.forEach((g) => (map[g] = (map[g] || 0) + 1));
+  let inter = 0;
+  B.forEach((g) => {
+    if (map[g] > 0) {
+      inter++;
+      map[g]--;
+    }
+  });
+  return (2 * inter) / (A.length + B.length);
+}
+function bestMatch(name, catalog) {
+  let best = null;
+  let score = 0;
+  catalog.forEach((c) => {
+    const s = similarity(name, c.name);
+    if (s > score) {
+      score = s;
+      best = c;
+    }
+  });
+  return { product: best, score };
+}
+
+function nowStamp() {
+  const d = new Date();
+  const p = (x) => String(x).padStart(2, "0");
+  return `${p(d.getDate())}.${p(d.getMonth() + 1)}.${d.getFullYear()} ${p(d.getHours())}:${p(
+    d.getMinutes()
+  )}`;
+}
+function dateStamp() {
+  const d = new Date();
+  const p = (x) => String(x).padStart(2, "0");
+  return `${p(d.getDate())}.${p(d.getMonth() + 1)}.${d.getFullYear()}`;
+}
+
+// Время накладной для фильтра по периоду
+function invTime(inv) {
+  if (inv.ts) return inv.ts;
+  if (inv.date) {
+    const [d, m, y] = inv.date.split(".").map(Number);
+    const t = new Date(y, (m || 1) - 1, d || 1).getTime();
+    if (!isNaN(t)) return t;
+  }
+  return 0;
+}
+function periodFrom(period) {
+  if (period === "all") return 0;
+  if (period === "today") {
+    const d = new Date();
+    d.setHours(0, 0, 0, 0);
+    return d.getTime();
+  }
+  const n = period === "7" ? 7 : 30;
+  return Date.now() - n * 86400000;
+}
+
+function WarehouseApp() {
+  const [ready, setReady] = useState(false);
+  const [catalog, setCatalog] = useState([]);
+  const [invoices, setInvoices] = useState([]);
+  const [movements, setMovements] = useState([]);
+  const [counter, setCounter] = useState(1);
+  const [clients, setClients] = useState({});
+
+  const [view, setView] = useState("order");
+  const [period, setPeriod] = useState("30");
+  const [docType, setDocType] = useState("sale"); // sale | purchase
+  const [counterparty, setCounterparty] = useState("");
+  const [orderText, setOrderText] = useState("");
+  const [image, setImage] = useState(null); // {data, mime, name}
+  const [parsing, setParsing] = useState(false);
+  const [parseError, setParseError] = useState("");
+  const [positions, setPositions] = useState(null); // editable rows
+  const [openInvoice, setOpenInvoice] = useState(null);
+  const [toast, setToast] = useState("");
+  const [np, setNp] = useState({ name: "", unit: "шт", price: "", cost: "", stock: "" });
+  const [settings, setSettings] = useState({
+    provider: "gemini",
+    geminiKey: "",
+    geminiModel: "gemini-2.5-flash",
+    ocrKey: "",
+  });
+  const [showSettings, setShowSettings] = useState(false);
+  const fileRef = useRef(null);
+
+  // ── загрузка / сохранение ───────────────────────────────────
+  useEffect(() => {
+    (async () => {
+      let data = null;
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (raw) data = JSON.parse(raw);
+      } catch (e) {}
+      const d = data || SEED;
+      setCatalog((d.catalog || []).map((c) => ({ cost: 0, ...c })));
+      setInvoices(d.invoices || []);
+      setMovements(d.movements || []);
+      setCounter(d.counter || 1);
+      setClients(d.clients || {});
+      try {
+        const s = localStorage.getItem(SETTINGS_KEY);
+        if (s) setSettings((prev) => ({ ...prev, ...JSON.parse(s) }));
+      } catch (e) {}
+      setReady(true);
+    })();
+  }, []);
+
+  function apply(next) {
+    if (next.catalog) setCatalog(next.catalog);
+    if (next.invoices) setInvoices(next.invoices);
+    if (next.movements) setMovements(next.movements);
+    if (next.counter !== undefined) setCounter(next.counter);
+    if (next.clients) setClients(next.clients);
+    const snap = {
+      catalog: next.catalog ?? catalog,
+      invoices: next.invoices ?? invoices,
+      movements: next.movements ?? movements,
+      counter: next.counter ?? counter,
+      clients: next.clients ?? clients,
+    };
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(snap));
+    } catch (e) {}
+  }
+
+  function flash(msg) {
+    setToast(msg);
+    setTimeout(() => setToast(""), 2600);
+  }
+
+  function saveSettings(next) {
+    setSettings(next);
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
+    } catch (e) {}
+  }
+
+  // ── загрузка и сжатие изображения (в JPEG под ~1 МБ) ────────────────────────────
+  function onPickImage(e) {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    setParseError("");
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        function render(maxDim, q) {
+          let w = img.width;
+          let h = img.height;
+          if (w > maxDim || h > maxDim) {
+            const k = Math.min(maxDim / w, maxDim / h);
+            w = Math.round(w * k);
+            h = Math.round(h * k);
+          }
+          const c = document.createElement("canvas");
+          c.width = w;
+          c.height = h;
+          const ctx = c.getContext("2d");
+          ctx.fillStyle = "#fff";
+          ctx.fillRect(0, 0, w, h);
+          ctx.drawImage(img, 0, 0, w, h);
+          return c.toDataURL("image/jpeg", q);
+        }
+        const LIMIT = 1300000; // ~1 МБ в base64 (лимит OCR.space free)
+        const steps = [
+          [1800, 0.85],
+          [1600, 0.78],
+          [1400, 0.7],
+          [1200, 0.62],
+          [1024, 0.55],
+        ];
+        let jpeg = render(1800, 0.85);
+        for (const [d, q] of steps) {
+          if (jpeg.length <= LIMIT) break;
+          jpeg = render(d, q);
+        }
+        setImage({ preview: jpeg, data: jpeg.split(",")[1], mime: "image/jpeg", name: f.name });
+        flash("Фото загружено. Нажмите «Распознать фото».");
+      };
+      img.onerror = () => setParseError("Не удалось открыть изображение. Используйте PNG или JPEG.");
+      img.src = String(reader.result);
+    };
+    reader.readAsDataURL(f);
+  }
+
+  // ── распознавание фото через выбранный облачный сервис ───────────────────────────
+  async function recognizeImage() {
+    if (!image) return;
+    if (settings.provider === "gemini" && !settings.geminiKey.trim()) {
+      setShowSettings(true);
+      setParseError("Укажите API-ключ Gemini в настройках (шестерёнка вверху).");
+      return;
+    }
+    if (settings.provider === "ocrspace" && !settings.ocrKey.trim()) {
+      setShowSettings(true);
+      setParseError("Укажите API-ключ OCR.space в настройках (шестерёнка вверху).");
+      return;
+    }
+    setParsing(true);
+    setParseError("");
+    try {
+      if (settings.provider === "gemini") {
+        await recognizeGemini();
+      } else {
+        await recognizeOcrSpace();
+      }
+    } catch (e) {
+      setParseError("Ошибка распознавания: " + (e?.message || "неизвестно"));
+    } finally {
+      setParsing(false);
+    }
+  }
+
+  // Gemini: фото → сразу структурированные позиции
+  async function recognizeGemini() {
+    const known = catalog.map((c) => c.name).slice(0, 120).join("; ");
+    const prompt =
+      "Извлеки все товарные позиции из изображения заказа (печатного или рукописного). " +
+      'Верни СТРОГО JSON-массив объектов {"name":string,"unit":string,"qty":number,"price":number|null}. ' +
+      "unit — единица (шт, кг, л, упак), по умолчанию 'шт'. qty — количество. " +
+      "price — цена за единицу в сомони или null. " +
+      (known ? "Известные товары: " + known + ". Используй точное название из списка, если позиция ему соответствует. " : "") +
+      "Только JSON-массив, без пояснений.";
+
+    const url =
+      "https://generativelanguage.googleapis.com/v1beta/models/" +
+      (settings.geminiModel || "gemini-2.5-flash") +
+      ":generateContent?key=" +
+      encodeURIComponent(settings.geminiKey.trim());
+
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              { inline_data: { mime_type: image.mime, data: image.data } },
+              { text: prompt },
+            ],
+          },
+        ],
+        generationConfig: { temperature: 0, responseMimeType: "application/json" },
+      }),
+    });
+    const data = await res.json();
+    if (data.error) throw new Error(data.error.message || "ошибка Gemini · HTTP " + res.status);
+    const text =
+      (data.candidates &&
+        data.candidates[0] &&
+        data.candidates[0].content &&
+        data.candidates[0].content.parts &&
+        data.candidates[0].content.parts.map((p) => p.text || "").join("")) ||
+      "";
+    const jsonText = (text.match(/\[[\s\S]*\]/) || [text])[0].replace(/```json|```/g, "").trim();
+    const arr = JSON.parse(jsonText);
+    if (!Array.isArray(arr) || arr.length === 0) throw new Error("позиции не найдены");
+    const rows = arr.map((it) => buildRow(String(it.name || "Без названия"), Number(it.qty) || 1, it.price, it.unit));
+    setPositions(rows);
+    flash(`Распознано ${rows.length} позиций.`);
+  }
+
+  // OCR.space: фото → текст → парсер
+  async function recognizeOcrSpace() {
+    const form = new FormData();
+    form.append("base64Image", image.preview);
+    form.append("language", "rus");
+    form.append("OCREngine", "2");
+    form.append("scale", "true");
+    form.append("apikey", settings.ocrKey.trim());
+    const res = await fetch("https://api.ocr.space/parse/image", { method: "POST", body: form });
+    const data = await res.json();
+    if (data.IsErroredOnProcessing) {
+      throw new Error((data.ErrorMessage && data.ErrorMessage[0]) || "OCR.space вернул ошибку");
+    }
+    const text = (data.ParsedResults && data.ParsedResults[0] && data.ParsedResults[0].ParsedText) || "";
+    if (!text.trim()) throw new Error("текст в фото не найден");
+    setOrderText(text);
+    flash("Текст распознан. Проверьте и нажмите «Распознать заказ».");
+  }
+
+  // ── парсер текста заказа (простой, без ИИ) ────────────────────────────────
+  function parseOrderText() {
+    const text = orderText.trim();
+    if (!text) {
+      setParseError("Вставьте текст заказа.");
+      return;
+    }
+    setParsing(true);
+    setParseError("");
+    try {
+      const lines = text.split("\n").filter((l) => l.trim());
+      const rows = [];
+      for (const line of lines) {
+        const m = line.match(
+          /^(.+?)\s*[—–\-:]\s*(\d+(?:[.,]\d+)?)\s*(?:по\s+(\d+(?:[.,]\d+)?))?\s*$/i
+        );
+        if (!m) continue;
+        const name = m[1].trim();
+        const qty = parseFloat(m[2].replace(",", "."));
+        const price = m[3] ? parseFloat(m[3].replace(",", ".")) : null;
+        if (!name || isNaN(qty)) continue;
+        rows.push(buildRow(name, qty, price, "шт"));
+      }
+      if (rows.length === 0)
+        throw new Error("не найдено позиций в формате «название — кол-во» или «название — кол-во по цена»");
+      setPositions(rows);
+      flash(`Распознано ${rows.length} позиций.`);
+    } catch (e) {
+      setParseError("Ошибка парсинга: " + (e?.message || "не удалось разобрать текст"));
+    } finally {
+      setParsing(false);
+    }
+  }
+
+  // Собирает позицию: нечёткое сопоставление + цена (заказ → клиент → каталог)
+  function buildRow(rawName, qty, priceIn, unitIn) {
+    const isSale = docType === "sale";
+    const key = custKey(counterparty);
+    const clientPrices = (clients[key] && clients[key].prices) || {};
+    let product = null;
+    let status = "new";
+    let candidate = null;
+    const bm = bestMatch(rawName, catalog);
+    if (bm.product && bm.score >= 0.72) {
+      product = bm.product;
+      status = "linked";
+    } else if (bm.product && bm.score >= 0.5) {
+      candidate = bm.product;
+      status = "confirm";
+    }
+    let finalPrice = 0;
+    let clientPriced = false;
+    if (priceIn != null && !isNaN(priceIn) && Number(priceIn) > 0) {
+      finalPrice = Number(priceIn);
+    } else if (isSale && product && clientPrices[product.id] != null) {
+      finalPrice = clientPrices[product.id];
+      clientPriced = true;
+    } else if (product) {
+      finalPrice = product.price;
+    }
+    return {
+      rid: uid(),
+      name: product ? product.name : rawName,
+      rawName,
+      unit: unitIn || (product ? product.unit : "шт"),
+      qty: round2(qty),
+      price: round2(finalPrice),
+      clientPriced,
+      matchId: product ? product.id : null,
+      status,
+      candidateId: candidate ? candidate.id : null,
+      candidateName: candidate ? candidate.name : null,
+    };
+  }
+  // ── экспорт накладной в PDF (html2canvas + jsPDF) ───────────────────────────
+  async function exportInvoicePdf(inv) {
+    const node = document.querySelector(".sa-doc");
+    if (!node || !window.html2canvas || !window.jspdf) {
+      flash("PDF-библиотека ещё грузится, повторите через секунду.");
+      return;
+    }
+    try {
+      const canvas = await window.html2canvas(node, {
+        scale: 2,
+        backgroundColor: "#ffffff",
+        ignoreElements: (el) => el.classList && el.classList.contains("no-print"),
+      });
+      const imgData = canvas.toDataURL("image/png");
+      const { jsPDF } = window.jspdf;
+      const pdf = new jsPDF({ unit: "pt", format: "a4" });
+      const margin = 28;
+      const pageW = pdf.internal.pageSize.getWidth();
+      const imgW = pageW - margin * 2;
+      const imgH = (canvas.height * imgW) / canvas.width;
+      pdf.addImage(imgData, "PNG", margin, margin, imgW, imgH);
+      const safe = (inv.number || "накладная").replace(/[^\dA-Za-zА-Яа-я]/g, "");
+      pdf.save("Накладная_" + safe + ".pdf");
+    } catch (e) {
+      flash("Не удалось создать PDF: " + (e?.message || "ошибка"));
+    }
+  }
+
+  // подтверждение/отклонение нечёткого совпадения
+  function confirmLink(rid, productId) {
+    const p = catalog.find((c) => c.id === productId);
+    if (!p) return;
+    const key = custKey(counterparty);
+    const cp = (clients[key] && clients[key].prices) || {};
+    setPositions((rows) =>
+      rows.map((r) =>
+        r.rid === rid
+          ? {
+              ...r,
+              matchId: p.id,
+              name: p.name,
+              unit: p.unit,
+              status: "linked",
+              candidateId: null,
+              candidateName: null,
+              clientPriced: docType === "sale" && cp[p.id] != null,
+              price: docType === "sale" && cp[p.id] != null ? round2(cp[p.id]) : r.price,
+            }
+          : r
+      )
+    );
+  }
+  function markNew(rid) {
+    setPositions((rows) =>
+      rows.map((r) =>
+        r.rid === rid
+          ? { ...r, matchId: null, name: r.rawName || r.name, status: "new", candidateId: null, candidateName: null }
+          : r
+      )
+    );
+  }
+
+  function updateRow(rid, field, value) {
+    setPositions((rows) =>
+      rows.map((r) => (r.rid === rid ? { ...r, [field]: value } : r))
+    );
+  }
+  function removeRow(rid) {
+    setPositions((rows) => rows.filter((r) => r.rid !== rid));
+  }
+  function addEmptyRow() {
+    setPositions((rows) => [
+      ...(rows || []),
+      { rid: uid(), name: "", rawName: "", unit: "шт", qty: 1, price: 0, matchId: null, status: "new", clientPriced: false, candidateId: null, candidateName: null },
+    ]);
+  }
+
+  const posTotal = (positions || []).reduce(
+    (s, r) => s + (Number(r.qty) || 0) * (Number(r.price) || 0),
+    0
+  );
+
+  // ── формирование накладной (черновик) ───────────────────────
+  function createInvoice() {
+    if ((positions || []).some((r) => r.status === "confirm")) {
+      flash("Уточните выделенные позиции: тот же товар или новый.");
+      return;
+    }
+    const rows = (positions || []).filter((r) => r.name.trim() && Number(r.qty) > 0);
+    if (rows.length === 0) {
+      flash("Добавьте хотя бы одну позицию.");
+      return;
+    }
+    const inv = {
+      id: uid(),
+      number: `№ ${String(counter).padStart(5, "0")}`,
+      date: dateStamp(),
+      type: docType,
+      ts: Date.now(),
+      counterparty: counterparty.trim() || (docType === "sale" ? "Покупатель" : "Поставщик"),
+      items: rows.map((r) => {
+        const prod =
+          catalog.find((c) => c.id === r.matchId) ||
+          catalog.find((c) => normalize(c.name) === normalize(r.name));
+        return {
+          name: r.name.trim(),
+          unit: r.unit,
+          qty: round2(r.qty),
+          price: round2(r.price),
+          sum: round2(Number(r.qty) * Number(r.price)),
+          cost: prod ? round2(prod.cost || 0) : 0,
+          matchId: r.matchId,
+        };
+      }),
+      total: round2(rows.reduce((s, r) => s + Number(r.qty) * Number(r.price), 0)),
+      posted: false,
+      createdAt: nowStamp(),
+    };
+    apply({ invoices: [inv, ...invoices], counter: counter + 1 });
+    setOpenInvoice(inv);
+    setPositions(null);
+    setOrderText("");
+    setImage(null);
+    if (fileRef.current) fileRef.current.value = "";
+    flash("Накладная сформирована.");
+  }
+
+  // ── проведение: списание/приход остатков + журнал ───────────
+  function postInvoice(inv) {
+    const cat = catalog.map((c) => ({ ...c }));
+    const newMoves = [];
+    const priced = []; // {pid, price} — для запоминания цен клиента
+    inv.items.forEach((it) => {
+      let p =
+        cat.find((c) => c.id === it.matchId) ||
+        cat.find((c) => normalize(c.name) === normalize(it.name));
+      if (!p) {
+        p = {
+          id: uid(),
+          name: it.name,
+          unit: it.unit,
+          price: it.price,
+          cost: inv.type === "purchase" ? it.price : it.cost || 0,
+          stock: 0,
+        };
+        cat.push(p);
+      }
+      const delta = inv.type === "purchase" ? it.qty : -it.qty;
+      p.stock = round2(p.stock + delta);
+      if (inv.type === "purchase" && it.price > 0) p.cost = it.price;
+      if (inv.type === "sale" && it.price > 0) priced.push({ pid: p.id, price: it.price });
+      newMoves.push({
+        id: uid(),
+        at: nowStamp(),
+        product: p.name,
+        qty: it.qty,
+        unit: it.unit,
+        kind: inv.type === "purchase" ? "in" : "out",
+        doc: inv.number,
+      });
+    });
+
+    // запоминаем цены покупателя
+    let clients2 = clients;
+    if (inv.type === "sale" && priced.length) {
+      const key = custKey(inv.counterparty);
+      const prev = clients[key] || { name: inv.counterparty, prices: {} };
+      const prices = { ...prev.prices };
+      priced.forEach((x) => (prices[x.pid] = x.price));
+      clients2 = { ...clients, [key]: { name: inv.counterparty, prices } };
+    }
+
+    const updatedInvoices = invoices.map((i) =>
+      i.id === inv.id ? { ...i, posted: true, postedAt: nowStamp() } : i
+    );
+    apply({ catalog: cat, invoices: updatedInvoices, movements: [...newMoves, ...movements], clients: clients2 });
+    setOpenInvoice({ ...inv, posted: true });
+    flash(inv.type === "purchase" ? "Проведено: остатки пополнены." : "Проведено: остатки списаны.");
+  }
+
+  // ── каталог: ручное добавление ──────────────────────────────
+  function addProduct() {
+    if (!np.name.trim()) {
+      flash("Укажите наименование.");
+      return;
+    }
+    const p = {
+      id: uid(),
+      name: np.name.trim(),
+      unit: np.unit || "шт",
+      price: round2(np.price || 0),
+      cost: round2(np.cost || 0),
+      stock: round2(np.stock || 0),
+    };
+    apply({ catalog: [p, ...catalog] });
+    setNp({ name: "", unit: "шт", price: "", cost: "", stock: "" });
+    flash("Товар добавлен.");
+  }
+  function adjustStock(id, delta) {
+    apply({
+      catalog: catalog.map((c) =>
+        c.id === id ? { ...c, stock: round2(c.stock + delta) } : c
+      ),
+    });
+  }
+  function deleteProduct(id) {
+    apply({ catalog: catalog.filter((c) => c.id !== id) });
+  }
+
+  function resetAll() {
+    apply({ catalog: SEED.catalog, invoices: [], movements: [], counter: 1 });
+    flash("Данные сброшены к демо-набору.");
+  }
+
+  const stockValue = catalog.reduce((s, c) => s + c.stock * c.price, 0);
+  const lowCount = catalog.filter((c) => c.stock <= 10).length;
+
+  // ── агрегация отчёта по выбранному периоду ──────────────────
+  function getReport() {
+    const from = periodFrom(period);
+    const posted = invoices.filter((i) => i.posted && invTime(i) >= from);
+    const sales = posted.filter((i) => i.type === "sale");
+    const purchases = posted.filter((i) => i.type === "purchase");
+
+    const revenue = sales.reduce((s, i) => s + i.total, 0);
+    let cogs = 0;
+    sales.forEach((i) => i.items.forEach((it) => (cogs += (it.cost || 0) * it.qty)));
+    const profit = revenue - cogs;
+    const purchaseTotal = purchases.reduce((s, i) => s + i.total, 0);
+    const orders = sales.length;
+    const avg = orders ? revenue / orders : 0;
+    const margin = revenue ? (profit / revenue) * 100 : 0;
+
+    // выручка по дням
+    const dayMap = {};
+    sales.forEach((i) => {
+      dayMap[i.date] = (dayMap[i.date] || 0) + i.total;
+    });
+    let days = Object.keys(dayMap)
+      .map((k) => {
+        const [d, m, y] = k.split(".").map(Number);
+        return { label: k.slice(0, 5), value: dayMap[k], t: new Date(y, m - 1, d).getTime() };
+      })
+      .sort((a, b) => a.t - b.t);
+    if (days.length > 14) days = days.slice(days.length - 14);
+
+    // топ товаров
+    const pmap = {};
+    sales.forEach((i) =>
+      i.items.forEach((it) => {
+        if (!pmap[it.name]) pmap[it.name] = { name: it.name, unit: it.unit, qty: 0, revenue: 0, profit: 0 };
+        pmap[it.name].qty += it.qty;
+        pmap[it.name].revenue += it.sum;
+        pmap[it.name].profit += (it.price - (it.cost || 0)) * it.qty;
+      })
+    );
+    const top = Object.values(pmap).sort((a, b) => b.revenue - a.revenue).slice(0, 8);
+
+    return { revenue, cogs, profit, purchaseTotal, orders, avg, margin, days, top };
+  }
+
+  if (!ready)
+    return (
+      <div className="sa-root">
+        <Styles />
+        <div className="sa-loading">Загрузка данных учёта…</div>
+      </div>
+    );
+
+  return (
+    <div className="sa-root">
+      <Styles />
+
+      {/* Шапка */}
+      <header className="sa-top">
+        <div className="sa-brand">
+          <div className="sa-logo">СА</div>
+          <div>
+            <div className="sa-title">СКЛАД·АИ</div>
+            <div className="sa-tag">учёт заказов · накладные · остатки</div>
+          </div>
+        </div>
+        <div className="sa-stats">
+          <Stat label="позиций" value={catalog.length} />
+          <Stat label="остаток, сом." value={money(stockValue)} />
+          <Stat label="накладных" value={invoices.length} />
+          <button className="sa-gear" onClick={() => setShowSettings(true)} title="Настройки распознавания">
+            ⚙️
+          </button>
+        </div>
+      </header>
+
+      {/* Навигация */}
+      <nav className="sa-tabs">
+        {[
+          ["order", "Новый заказ"],
+          ["goods", "Товары"],
+          ["invoices", "Накладные"],
+          ["report", "Отчёты"],
+          ["journal", "Журнал"],
+        ].map(([k, t]) => (
+          <button
+            key={k}
+            className={`sa-tab ${view === k ? "is-active" : ""}`}
+            onClick={() => setView(k)}
+          >
+            {t}
+            {k === "goods" && lowCount > 0 && <span className="sa-dot">{lowCount}</span>}
+          </button>
+        ))}
+      </nav>
+
+      <main className="sa-main">
+        {/* ── НОВЫЙ ЗАКАЗ ── */}
+        {view === "order" && (
+          <div className="sa-grid">
+            <section className="sa-card">
+              <h2 className="sa-h2">Заказ</h2>
+
+              <div className="sa-seg">
+                <button
+                  className={docType === "sale" ? "is-on" : ""}
+                  onClick={() => setDocType("sale")}
+                >
+                  Продажа · расход
+                </button>
+                <button
+                  className={docType === "purchase" ? "is-on" : ""}
+                  onClick={() => setDocType("purchase")}
+                >
+                  Закупка · приход
+                </button>
+              </div>
+
+              <label className="sa-label">
+                {docType === "sale" ? "Покупатель" : "Поставщик"}
+              </label>
+              <input
+                className="sa-input"
+                value={counterparty}
+                onChange={(e) => setCounterparty(e.target.value)}
+                placeholder={docType === "sale" ? "Напр. Магазин «Баракат»" : "Напр. ООО «Поставка»"}
+                list="sa-clients"
+              />
+              <datalist id="sa-clients">
+                {Object.values(clients).map((c, i) => (
+                  <option key={i} value={c.name} />
+                ))}
+              </datalist>
+              {docType === "sale" && counterparty.trim() && clients[custKey(counterparty)] && (
+                <div className="sa-clienthint">
+                  Для «{clients[custKey(counterparty)].name}» сохранены индивидуальные цены — подставлю автоматически.
+                </div>
+              )}
+
+              <label className="sa-label">Текст заказа</label>
+              <textarea
+                className="sa-textarea"
+                value={orderText}
+                onChange={(e) => setOrderText(e.target.value)}
+                placeholder={"Кока-Кола 0.5л — 20 шт\nХлеб тандырный — 50\nМолоко 1л — 30 по 9 сом"}
+                rows={6}
+              />
+
+              <div className="sa-uploadrow">
+                <button className="sa-ghost" onClick={() => fileRef.current?.click()}>
+                  📎 Скриншот заказа
+                </button>
+                <input
+                  ref={fileRef}
+                  type="file"
+                  accept="image/*"
+                  onChange={onPickImage}
+                  style={{ display: "none" }}
+                />
+                {image && (
+                  <span className="sa-chip">
+                    <img className="sa-thumb" src={image.preview} alt="" />
+                    {image.name}
+                    <button onClick={() => { setImage(null); if (fileRef.current) fileRef.current.value=""; }}>×</button>
+                  </span>
+                )}
+              </div>
+              <div className="sa-livehint">
+                {settings.provider === "gemini"
+                  ? "📸 Фото → «Распознать фото»: ИИ прочитает заказ (в т.ч. рукописный) и сразу заполнит позиции."
+                  : "📸 Фото → «Распознать фото»: OCR извлечёт текст, затем нажмите «Распознать заказ»."}
+              </div>
+
+              {parseError && <div className="sa-err">{parseError}</div>}
+
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                {image && (
+                  <button className="sa-primary" onClick={recognizeImage} disabled={parsing}>
+                    {parsing ? <span className="sa-spin" /> : "📸"} {parsing ? "Распознаю…" : "Распознать фото"}
+                  </button>
+                )}
+                {orderText.trim() && (
+                  <button className="sa-primary" onClick={parseOrderText} disabled={parsing}>
+                    {parsing ? <span className="sa-spin" /> : "⚡"} {parsing ? "Парсинг…" : "Распознать заказ"}
+                  </button>
+                )}
+                {!image && !orderText.trim() && (
+                  <div className="sa-empty" style={{ flex: 1, margin: 0 }}>
+                    Загрузите фото или впишите текст заказа выше.
+                  </div>
+                )}
+              </div>
+            </section>
+
+            <section className="sa-card">
+              <h2 className="sa-h2">Распознанные позиции</h2>
+              {!positions && !parsing && (
+                <div className="sa-empty">
+                  Вставьте заказ слева и нажмите «Распознать». Позиции появятся здесь — их можно
+                  отредактировать перед формированием накладной.
+                  <div style={{ marginTop: 14 }}>
+                    <button className="sa-ghost sm" onClick={addEmptyRow}>Ввести вручную</button>
+                  </div>
+                </div>
+              )}
+              {parsing && <div className="sa-scan">Сканирую заказ…</div>}
+
+              {positions && (
+                <div className="sa-fade">
+                  <div className="sa-postable">
+                    <div className="sa-pthead">
+                      <span>Наименование</span>
+                      <span>Кол-во</span>
+                      <span>Цена</span>
+                      <span>Сумма</span>
+                      <span></span>
+                    </div>
+                    {positions.map((r) => (
+                      <div className="sa-posgroup" key={r.rid}>
+                        <div className="sa-ptrow">
+                          <div className="sa-pname">
+                            <input
+                              value={r.name}
+                              onChange={(e) => updateRow(r.rid, "name", e.target.value)}
+                            />
+                            <div className="sa-badges">
+                              {r.status === "linked" && <span className="sa-badge ok">в каталоге</span>}
+                              {r.status === "new" && <span className="sa-badge new">новый</span>}
+                              {r.status === "confirm" && <span className="sa-badge confirm">уточнить</span>}
+                              {r.clientPriced && <span className="sa-badge client">цена клиента</span>}
+                            </div>
+                          </div>
+                          <input
+                            className="sa-num"
+                            type="number"
+                            value={r.qty}
+                            onChange={(e) => updateRow(r.rid, "qty", e.target.value)}
+                          />
+                          <input
+                            className={`sa-num ${Number(r.price) === 0 ? "warn" : ""}`}
+                            type="number"
+                            value={r.price}
+                            onChange={(e) => updateRow(r.rid, "price", e.target.value)}
+                          />
+                          <span className="sa-sum">
+                            {money((Number(r.qty) || 0) * (Number(r.price) || 0))}
+                          </span>
+                          <button className="sa-x" onClick={() => removeRow(r.rid)}>×</button>
+                        </div>
+                        {r.status === "confirm" && (
+                          <div className="sa-confirm">
+                            <span>Возможно, это «{r.candidateName}». Тот же товар?</span>
+                            <div className="sa-confirmbtns">
+                              <button onClick={() => confirmLink(r.rid, r.candidateId)}>Да, это он</button>
+                              <button className="alt" onClick={() => markNew(r.rid)}>Новый товар</button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                  <button className="sa-addrow" onClick={addEmptyRow}>+ позиция</button>
+
+                  <div className="sa-totalbar">
+                    <span>Итого</span>
+                    <strong>{money(posTotal)} сом.</strong>
+                  </div>
+                  <button className="sa-primary" onClick={createInvoice}>
+                    Сформировать накладную
+                  </button>
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {/* ── ТОВАРЫ ── */}
+        {view === "goods" && (
+          <div className="sa-card">
+            <div className="sa-cardhead">
+              <h2 className="sa-h2">Каталог и остатки</h2>
+              <button className="sa-ghost sm" onClick={resetAll}>Сбросить демо</button>
+            </div>
+
+            <div className="sa-addbar">
+              <input
+                placeholder="Наименование"
+                value={np.name}
+                onChange={(e) => setNp({ ...np, name: e.target.value })}
+              />
+              <input
+                placeholder="ед."
+                value={np.unit}
+                onChange={(e) => setNp({ ...np, unit: e.target.value })}
+              />
+              <input
+                placeholder="себест."
+                type="number"
+                value={np.cost}
+                onChange={(e) => setNp({ ...np, cost: e.target.value })}
+              />
+              <input
+                placeholder="цена"
+                type="number"
+                value={np.price}
+                onChange={(e) => setNp({ ...np, price: e.target.value })}
+              />
+              <input
+                placeholder="остаток"
+                type="number"
+                value={np.stock}
+                onChange={(e) => setNp({ ...np, stock: e.target.value })}
+              />
+              <button className="sa-primary sm" onClick={addProduct}>Добавить</button>
+            </div>
+
+            <div className="sa-table">
+              <div className="sa-thead goods">
+                <span>Наименование</span>
+                <span>Ед.</span>
+                <span>Себест.</span>
+                <span>Цена</span>
+                <span>Остаток</span>
+                <span>Стоимость</span>
+                <span></span>
+              </div>
+              {catalog.length === 0 && <div className="sa-empty">Каталог пуст. Добавьте товар выше.</div>}
+              {catalog.map((c) => (
+                <div className="sa-trow goods" key={c.id}>
+                  <span className="sa-strong">{c.name}</span>
+                  <span className="sa-muted">{c.unit}</span>
+                  <span className="sa-muted">{money(c.cost || 0)}</span>
+                  <span>{money(c.price)}</span>
+                  <span className={`sa-stock ${c.stock <= 10 ? "low" : c.stock < 0 ? "neg" : ""}`}>
+                    <button onClick={() => adjustStock(c.id, -1)}>−</button>
+                    <b>{money(c.stock)}</b>
+                    <button onClick={() => adjustStock(c.id, 1)}>+</button>
+                  </span>
+                  <span>{money(c.stock * c.price)}</span>
+                  <button className="sa-x" onClick={() => deleteProduct(c.id)}>×</button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* ── НАКЛАДНЫЕ ── */}
+        {view === "invoices" && (
+          <div className="sa-card">
+            <h2 className="sa-h2">Накладные</h2>
+            {invoices.length === 0 && (
+              <div className="sa-empty">Накладных пока нет. Сформируйте первую во вкладке «Новый заказ».</div>
+            )}
+            <div className="sa-table">
+              {invoices.map((inv) => (
+                <button className="sa-invrow" key={inv.id} onClick={() => setOpenInvoice(inv)}>
+                  <span className="sa-invnum">{inv.number}</span>
+                  <span className={`sa-pill ${inv.type}`}>
+                    {inv.type === "sale" ? "Реализация" : "Приход"}
+                  </span>
+                  <span className="sa-muted">{inv.counterparty}</span>
+                  <span className="sa-muted">{inv.date}</span>
+                  <span className="sa-strong">{money(inv.total)} сом.</span>
+                  <span className={`sa-status ${inv.posted ? "done" : ""}`}>
+                    {inv.posted ? "проведено" : "черновик"}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* ── ОТЧЁТЫ ── */}
+        {view === "report" &&
+          (() => {
+            const r = getReport();
+            return (
+              <div className="sa-fade">
+                <div className="sa-seg sa-period">
+                  {[
+                    ["today", "Сегодня"],
+                    ["7", "7 дней"],
+                    ["30", "30 дней"],
+                    ["all", "Всё время"],
+                  ].map(([k, t]) => (
+                    <button key={k} className={period === k ? "is-on" : ""} onClick={() => setPeriod(k)}>
+                      {t}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="sa-kpis">
+                  <Kpi label="Выручка" value={money(r.revenue)} unit="сом." tone="accent" />
+                  <Kpi label="Себестоимость" value={money(r.cogs)} unit="сом." />
+                  <Kpi label="Прибыль" value={money(r.profit)} unit="сом." tone={r.profit >= 0 ? "accent" : "red"} />
+                  <Kpi label="Рентабельность" value={r.margin.toFixed(1)} unit="%" />
+                  <Kpi label="Продаж" value={r.orders} unit="шт" />
+                  <Kpi label="Средний чек" value={money(r.avg)} unit="сом." />
+                </div>
+
+                <div className="sa-card" style={{ marginTop: 16 }}>
+                  <div className="sa-cardhead">
+                    <h2 className="sa-h2">Продажи по дням</h2>
+                    <span className="sa-muted" style={{ fontSize: 12 }}>
+                      Закупки за период: {money(r.purchaseTotal)} сом.
+                    </span>
+                  </div>
+                  <MiniBars data={r.days} />
+                </div>
+
+                <div className="sa-card" style={{ marginTop: 16 }}>
+                  <h2 className="sa-h2">Топ товаров</h2>
+                  {r.top.length === 0 && (
+                    <div className="sa-empty">
+                      Нет продаж за выбранный период. Проведите расходную накладную, чтобы увидеть статистику.
+                    </div>
+                  )}
+                  {r.top.length > 0 && (
+                    <div className="sa-table">
+                      <div className="sa-thead top">
+                        <span>Товар</span>
+                        <span>Продано</span>
+                        <span>Выручка</span>
+                        <span>Прибыль</span>
+                      </div>
+                      {r.top.map((p, i) => (
+                        <div className="sa-trow top" key={i}>
+                          <span className="sa-strong">{p.name}</span>
+                          <span>{money(p.qty)} {p.unit}</span>
+                          <span>{money(p.revenue)}</span>
+                          <span className={p.profit >= 0 ? "sa-move in" : "sa-move out"}>{money(p.profit)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="sa-hint">
+                    Прибыль = (цена продажи − себестоимость) × количество. Себестоимость берётся из карточки товара
+                    и обновляется при проведении закупок.
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
+        {/* ── ЖУРНАЛ ── */}
+        {view === "journal" && (
+          <div className="sa-card">
+            <h2 className="sa-h2">Журнал движений</h2>
+            {movements.length === 0 && (
+              <div className="sa-empty">Движений пока нет. Они появятся после проведения накладных.</div>
+            )}
+            <div className="sa-table">
+              <div className="sa-thead jour">
+                <span>Дата</span>
+                <span>Товар</span>
+                <span>Документ</span>
+                <span>Движение</span>
+              </div>
+              {movements.map((m) => (
+                <div className="sa-trow jour" key={m.id}>
+                  <span className="sa-muted">{m.at}</span>
+                  <span className="sa-strong">{m.product}</span>
+                  <span className="sa-muted">{m.doc}</span>
+                  <span className={`sa-move ${m.kind}`}>
+                    {m.kind === "in" ? "+" : "−"}
+                    {money(m.qty)} {m.unit}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </main>
+
+      {/* ── Накладная (просмотр/печать) ── */}
+      {openInvoice && (
+        <div className="sa-overlay" onClick={() => setOpenInvoice(null)}>
+          <div className="sa-doc print-area" onClick={(e) => e.stopPropagation()}>
+            <div className="sa-docclose no-print">
+              <button onClick={() => setOpenInvoice(null)}>Закрыть</button>
+            </div>
+
+            <div className="sa-dochead">
+              <div>
+                <div className="sa-doctitle">
+                  {openInvoice.type === "sale" ? "Расходная накладная" : "Приходная накладная"}
+                </div>
+                <div className="sa-docnum">{openInvoice.number} от {openInvoice.date}</div>
+              </div>
+              {openInvoice.posted && <div className="sa-stamp">ПРОВЕДЕНО</div>}
+            </div>
+
+            <div className="sa-docmeta">
+              <div>
+                <span>{openInvoice.type === "sale" ? "Покупатель" : "Поставщик"}:</span>{" "}
+                <b>{openInvoice.counterparty}</b>
+              </div>
+            </div>
+
+            <table className="sa-doctable">
+              <thead>
+                <tr>
+                  <th>№</th>
+                  <th>Наименование</th>
+                  <th>Ед.</th>
+                  <th>Кол-во</th>
+                  <th>Цена</th>
+                  <th>Сумма</th>
+                </tr>
+              </thead>
+              <tbody>
+                {openInvoice.items.map((it, i) => (
+                  <tr key={i}>
+                    <td>{i + 1}</td>
+                    <td className="l">{it.name}</td>
+                    <td>{it.unit}</td>
+                    <td>{money(it.qty)}</td>
+                    <td>{money(it.price)}</td>
+                    <td>{money(it.sum)}</td>
+                  </tr>
+                ))}
+              </tbody>
+              <tfoot>
+                <tr>
+                  <td colSpan={5} className="r">Итого к {openInvoice.type === "sale" ? "оплате" : "приёму"}:</td>
+                  <td>{money(openInvoice.total)} сом.</td>
+                </tr>
+              </tfoot>
+            </table>
+
+            <div className="sa-docsign">
+              <span>Отпустил ____________</span>
+              <span>Принял ____________</span>
+            </div>
+
+            <div className="sa-docactions no-print">
+              {!openInvoice.posted && (
+                <button className="sa-primary" onClick={() => postInvoice(openInvoice)}>
+                  Провести (обновить остатки)
+                </button>
+              )}
+              <button className="sa-ghost" onClick={() => exportInvoicePdf(openInvoice)}>📄 PDF</button>
+              <button className="sa-ghost" onClick={() => window.print()}>🖨 Печать</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showSettings && (
+        <div className="sa-overlay" onClick={() => setShowSettings(false)}>
+          <div className="sa-settings" onClick={(e) => e.stopPropagation()}>
+            <div className="sa-docclose">
+              <button onClick={() => setShowSettings(false)}>Закрыть</button>
+            </div>
+            <h2 className="sa-h2">Распознавание фото</h2>
+
+            <label className="sa-label">Сервис распознавания</label>
+            <div className="sa-seg">
+              <button
+                className={settings.provider === "gemini" ? "is-on" : ""}
+                onClick={() => saveSettings({ ...settings, provider: "gemini" })}
+              >
+                Gemini (ИИ)
+              </button>
+              <button
+                className={settings.provider === "ocrspace" ? "is-on" : ""}
+                onClick={() => saveSettings({ ...settings, provider: "ocrspace" })}
+              >
+                OCR.space
+              </button>
+            </div>
+
+            {settings.provider === "gemini" ? (
+              <>
+                <label className="sa-label">API-ключ Gemini</label>
+                <input
+                  className="sa-input"
+                  type="password"
+                  value={settings.geminiKey}
+                  onChange={(e) => saveSettings({ ...settings, geminiKey: e.target.value })}
+                  placeholder="AIza..."
+                />
+                <label className="sa-label">Модель</label>
+                <input
+                  className="sa-input"
+                  value={settings.geminiModel}
+                  onChange={(e) => saveSettings({ ...settings, geminiModel: e.target.value })}
+                  placeholder="gemini-2.5-flash"
+                />
+                <div className="sa-livehint">
+                  Бесплатный ключ: aistudio.google.com → «Get API key». Читает фото и рукописный
+                  текст, сразу заполняет позиции. При недоступности в регионе используйте VPN.
+                </div>
+              </>
+            ) : (
+              <>
+                <label className="sa-label">API-ключ OCR.space</label>
+                <input
+                  className="sa-input"
+                  type="password"
+                  value={settings.ocrKey}
+                  onChange={(e) => saveSettings({ ...settings, ocrKey: e.target.value })}
+                  placeholder="ключ из письма"
+                />
+                <div className="sa-livehint">
+                  Бесплатный ключ: ocr.space/ocrapi/freekey. Извлекает текст (до 25 000 запросов/мес),
+                  затем нажмите «Распознать заказ».
+                </div>
+              </>
+            )}
+
+            <div className="sa-err" style={{ background: "#fff8ec", color: "#8a5a00", borderColor: "#f0d9a8" }}>
+              Ключ хранится только в этом браузере (localStorage) и отправляется напрямую в выбранный
+              сервис.
+            </div>
+            <button className="sa-primary" onClick={() => setShowSettings(false)}>
+              Готово
+            </button>
+          </div>
+        </div>
+      )}
+
+      {toast && <div className="sa-toast">{toast}</div>}
+    </div>
+  );
+}
+
+function Stat({ label, value }) {
+  return (
+    <div className="sa-stat">
+      <div className="sa-statv">{value}</div>
+      <div className="sa-statl">{label}</div>
+    </div>
+  );
+}
+
+function Kpi({ label, value, unit, tone }) {
+  return (
+    <div className="sa-kpi">
+      <div className="sa-kpilabel">{label}</div>
+      <div className={`sa-kpival ${tone || ""}`}>
+        {value}
+        <span> {unit}</span>
+      </div>
+    </div>
+  );
+}
+
+function MiniBars({ data }) {
+  if (!data || data.length === 0)
+    return <div className="sa-empty">Нет продаж за период.</div>;
+  const max = Math.max(...data.map((d) => d.value), 1);
+  return (
+    <div className="sa-bars">
+      {data.map((d, i) => (
+        <div className="sa-barcol" key={i} title={`${d.label}: ${new Intl.NumberFormat("ru-RU").format(Math.round(d.value))} сом.`}>
+          <div className="sa-barwrap">
+            <div className="sa-barval">{Math.round(d.value)}</div>
+            <div className="sa-bar" style={{ height: Math.max(4, (d.value / max) * 100) + "%" }} />
+          </div>
+          <div className="sa-barlabel">{d.label}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function Styles() {
+  return (
+    <style>{`
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap');
+    .sa-root{--ink:#171a21;--paper:#f6f7f9;--surface:#ffffff;--line:#e6e8ee;--muted:#7c828f;--accent:#0e7c66;--accent2:#0a5f4e;--red:#c0392b;--amber:#b7791f;
+      font-family:'Inter',ui-sans-serif,system-ui,sans-serif;color:var(--ink);background:var(--paper);min-height:100vh;line-height:1.45;-webkit-font-smoothing:antialiased;}
+    .sa-root *{box-sizing:border-box;}
+    .sa-num,.sa-statv,.sa-sum,.sa-invnum,.sa-doctable td,.sa-doctable th,.sa-move,.sa-stock b{font-family:'JetBrains Mono',ui-monospace,monospace;font-variant-numeric:tabular-nums;}
+
+    .sa-top{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;
+      padding:16px 22px;background:var(--surface);border-bottom:1px solid var(--line);}
+    .sa-brand{display:flex;align-items:center;gap:12px;}
+    .sa-logo{width:42px;height:42px;border-radius:11px;background:var(--accent);color:#fff;display:grid;place-items:center;font-weight:700;font-size:15px;letter-spacing:.5px;box-shadow:0 4px 14px rgba(14,124,102,.28);}
+    .sa-title{font-weight:700;font-size:18px;letter-spacing:.6px;}
+    .sa-tag{font-size:12px;color:var(--muted);}
+    .sa-stats{display:flex;gap:10px;}
+    .sa-stat{background:var(--paper);border:1px solid var(--line);border-radius:11px;padding:8px 14px;min-width:92px;text-align:right;}
+    .sa-statv{font-weight:700;font-size:16px;}
+    .sa-statl{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.4px;}
+
+    .sa-tabs{display:flex;gap:4px;padding:10px 18px 0;background:var(--surface);border-bottom:1px solid var(--line);overflow-x:auto;}
+    .sa-tab{position:relative;border:none;background:none;padding:10px 16px;font-size:14px;font-weight:600;color:var(--muted);cursor:pointer;border-radius:9px 9px 0 0;white-space:nowrap;font-family:inherit;}
+    .sa-tab.is-active{color:var(--ink);box-shadow:inset 0 -2px 0 var(--accent);}
+    .sa-tab:hover{color:var(--ink);}
+    .sa-dot{margin-left:6px;background:var(--amber);color:#fff;font-size:11px;border-radius:9px;padding:1px 6px;font-family:'JetBrains Mono',monospace;}
+
+    .sa-main{max-width:1080px;margin:0 auto;padding:22px 18px 60px;}
+    .sa-grid{display:grid;grid-template-columns:1fr 1fr;gap:18px;}
+    @media(max-width:820px){.sa-grid{grid-template-columns:1fr;}.sa-stats{width:100%;}}
+
+    .sa-card{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:20px;box-shadow:0 1px 2px rgba(20,26,40,.04);}
+    .sa-cardhead{display:flex;justify-content:space-between;align-items:center;}
+    .sa-h2{font-size:14px;font-weight:700;text-transform:uppercase;letter-spacing:.7px;color:var(--ink);margin:0 0 14px;}
+
+    .sa-seg{display:flex;background:var(--paper);border:1px solid var(--line);border-radius:11px;padding:3px;margin-bottom:14px;}
+    .sa-seg button{flex:1;border:none;background:none;padding:9px;font-size:13px;font-weight:600;color:var(--muted);cursor:pointer;border-radius:8px;font-family:inherit;}
+    .sa-seg button.is-on{background:var(--surface);color:var(--ink);box-shadow:0 1px 3px rgba(20,26,40,.1);}
+
+    .sa-label{display:block;font-size:12px;font-weight:600;color:var(--muted);margin:12px 0 5px;}
+    .sa-input,.sa-textarea{width:100%;border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:14px;font-family:inherit;color:var(--ink);background:var(--surface);}
+    .sa-textarea{resize:vertical;line-height:1.5;}
+    .sa-input:focus,.sa-textarea:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(14,124,102,.12);}
+
+    .sa-uploadrow{display:flex;align-items:center;gap:10px;margin:12px 0;flex-wrap:wrap;}
+    .sa-chip{display:inline-flex;align-items:center;gap:6px;background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:5px 10px;font-size:12px;}
+    .sa-chip button{border:none;background:none;cursor:pointer;font-size:15px;color:var(--muted);line-height:1;}
+    .sa-thumb{width:34px;height:34px;object-fit:cover;border-radius:6px;border:1px solid var(--line);}
+
+    .sa-primary{width:100%;border:none;background:var(--accent);color:#fff;padding:12px;border-radius:11px;font-size:14px;font-weight:600;cursor:pointer;margin-top:8px;display:inline-flex;align-items:center;justify-content:center;gap:8px;font-family:inherit;transition:background .15s;}
+    .sa-primary:hover{background:var(--accent2);}
+    .sa-primary:disabled{opacity:.6;cursor:default;}
+    .sa-primary.sm{width:auto;padding:10px 16px;margin:0;}
+    .sa-ghost{border:1px solid var(--line);background:var(--surface);color:var(--ink);padding:10px 14px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;font-family:inherit;}
+    .sa-ghost.sm{padding:7px 12px;font-size:12px;}
+    .sa-ghost:hover{border-color:var(--accent);color:var(--accent);}
+
+    .sa-err{background:#fdecea;color:var(--red);border:1px solid #f5c6c0;border-radius:9px;padding:9px 12px;font-size:13px;margin:10px 0;}
+    .sa-empty{color:var(--muted);font-size:13px;padding:24px 6px;text-align:center;line-height:1.6;}
+    .sa-scan{color:var(--accent);font-size:13px;font-weight:600;padding:20px 6px;text-align:center;animation:pulse 1.2s ease-in-out infinite;}
+
+    .sa-postable{border:1px solid var(--line);border-radius:11px;overflow:hidden;}
+    .sa-pthead,.sa-ptrow{display:grid;grid-template-columns:1fr 64px 72px 80px 28px;gap:8px;align-items:center;padding:8px 10px;}
+    .sa-pthead{background:var(--paper);font-size:11px;text-transform:uppercase;letter-spacing:.4px;color:var(--muted);font-weight:600;}
+    .sa-ptrow{border-top:1px solid var(--line);}
+    .sa-pname{display:flex;flex-direction:column;gap:4px;}
+    .sa-pname input{border:none;border-bottom:1px solid transparent;font-size:13px;font-weight:500;padding:2px 0;font-family:inherit;background:none;}
+    .sa-pname input:focus{outline:none;border-bottom-color:var(--accent);}
+    .sa-badge{font-size:10px;font-weight:600;border-radius:6px;padding:1px 6px;width:fit-content;}
+    .sa-badge.ok{background:#e3f4ef;color:var(--accent2);}
+    .sa-badge.new{background:#fdf0e3;color:var(--amber);}
+    .sa-badge.confirm{background:#e7eefb;color:#2b59c3;}
+    .sa-badge.client{background:#efe6fb;color:#6b3fc3;}
+    .sa-badges{display:flex;gap:4px;flex-wrap:wrap;}
+    .sa-confirm{display:flex;justify-content:space-between;align-items:center;gap:10px;background:#f2f6ff;border-top:1px solid var(--line);padding:8px 10px;font-size:12px;flex-wrap:wrap;}
+    .sa-confirmbtns{display:flex;gap:6px;}
+    .sa-confirm button{border:none;background:var(--accent);color:#fff;border-radius:7px;padding:5px 11px;font-size:12px;font-weight:600;cursor:pointer;font-family:inherit;}
+    .sa-confirm button.alt{background:#fff;border:1px solid var(--line);color:var(--ink);}
+    .sa-clienthint{font-size:12px;color:var(--accent2);background:#eef8f4;border:1px solid #cfeae0;border-radius:9px;padding:8px 11px;margin-top:8px;}
+    .sa-livehint{font-size:12px;color:var(--muted);margin:8px 0 0;line-height:1.5;}
+    .sa-num{width:100%;border:1px solid var(--line);border-radius:7px;padding:6px;font-size:13px;text-align:right;}
+    .sa-num:focus{outline:none;border-color:var(--accent);}
+    .sa-num.warn{border-color:var(--amber);background:#fffaf0;}
+    .sa-sum{font-size:13px;font-weight:600;text-align:right;}
+    .sa-x{border:none;background:none;color:var(--muted);font-size:18px;cursor:pointer;line-height:1;}
+    .sa-x:hover{color:var(--red);}
+    .sa-addrow{border:1px dashed var(--line);background:none;width:100%;padding:8px;border-radius:9px;color:var(--muted);font-size:12px;font-weight:600;cursor:pointer;margin-top:8px;font-family:inherit;}
+    .sa-addrow:hover{border-color:var(--accent);color:var(--accent);}
+    .sa-totalbar{display:flex;justify-content:space-between;align-items:center;padding:12px 4px;font-size:14px;border-top:1px solid var(--line);margin-top:12px;}
+    .sa-totalbar strong{font-size:18px;font-family:'JetBrains Mono',monospace;}
+
+    .sa-addbar{display:grid;grid-template-columns:2fr 54px 76px 76px 76px auto;gap:8px;margin-bottom:14px;}
+    @media(max-width:640px){.sa-addbar{grid-template-columns:1fr 1fr;}}
+    .sa-addbar input{border:1px solid var(--line);border-radius:9px;padding:9px;font-size:13px;font-family:inherit;}
+    .sa-addbar input:focus{outline:none;border-color:var(--accent);}
+
+    .sa-table{display:flex;flex-direction:column;}
+    .sa-thead{display:grid;gap:8px;padding:8px 10px;font-size:11px;text-transform:uppercase;letter-spacing:.4px;color:var(--muted);font-weight:600;border-bottom:1px solid var(--line);}
+    .sa-thead.goods,.sa-trow.goods{grid-template-columns:1fr 44px 74px 74px 118px 96px 28px;}
+    .sa-thead.jour,.sa-trow.jour{grid-template-columns:140px 1fr 90px 120px;}
+    .sa-thead.top,.sa-trow.top{grid-template-columns:1fr 110px 110px 110px;}
+    .sa-trow{display:grid;gap:8px;padding:11px 10px;align-items:center;border-bottom:1px solid var(--line);font-size:13px;}
+    .sa-trow:hover{background:var(--paper);}
+    @media(max-width:640px){.sa-thead{display:none;}.sa-trow{grid-template-columns:1fr 1fr!important;font-size:12px;}}
+    .sa-strong{font-weight:600;}
+    .sa-muted{color:var(--muted);}
+    .sa-stock{display:inline-flex;align-items:center;gap:8px;}
+    .sa-stock button{width:24px;height:24px;border:1px solid var(--line);background:var(--surface);border-radius:7px;cursor:pointer;font-size:14px;line-height:1;color:var(--ink);}
+    .sa-stock button:hover{border-color:var(--accent);color:var(--accent);}
+    .sa-stock b{min-width:48px;text-align:center;}
+    .sa-stock.low b{color:var(--amber);}
+    .sa-stock.neg b{color:var(--red);}
+
+    .sa-invrow{display:grid;grid-template-columns:90px 110px 1fr 100px 120px 110px;gap:10px;align-items:center;padding:13px 10px;border:none;border-bottom:1px solid var(--line);background:none;cursor:pointer;text-align:left;font-family:inherit;font-size:13px;color:var(--ink);}
+    .sa-invrow:hover{background:var(--paper);}
+    @media(max-width:720px){.sa-invrow{grid-template-columns:1fr 1fr;}}
+    .sa-invnum{font-weight:600;}
+    .sa-pill{font-size:11px;font-weight:600;border-radius:7px;padding:3px 9px;width:fit-content;}
+    .sa-pill.sale{background:#fdecec;color:var(--red);}
+    .sa-pill.purchase{background:#e3f4ef;color:var(--accent2);}
+    .sa-status{font-size:11px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.4px;}
+    .sa-status.done{color:var(--accent);}
+    .sa-move{font-weight:600;text-align:right;}
+    .sa-move.in{color:var(--accent);}
+    .sa-move.out{color:var(--red);}
+
+    .sa-overlay{position:fixed;inset:0;background:rgba(20,26,40,.5);display:flex;align-items:flex-start;justify-content:center;padding:30px 16px;overflow-y:auto;z-index:50;animation:fade .2s ease;}
+    .sa-doc{background:#fff;width:100%;max-width:640px;border-radius:14px;padding:30px;box-shadow:0 20px 60px rgba(0,0,0,.3);position:relative;}
+    .sa-docclose{position:absolute;top:14px;right:16px;}
+    .sa-docclose button{border:none;background:none;color:var(--muted);font-size:13px;cursor:pointer;font-weight:600;}
+    .sa-dochead{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid var(--ink);padding-bottom:14px;}
+    .sa-doctitle{font-size:18px;font-weight:700;}
+    .sa-docnum{font-size:13px;color:var(--muted);margin-top:3px;font-family:'JetBrains Mono',monospace;}
+    .sa-stamp{border:2px solid var(--accent);color:var(--accent);font-weight:700;font-size:15px;letter-spacing:1px;padding:6px 14px;border-radius:8px;transform:rotate(-9deg);opacity:.85;}
+    .sa-docmeta{font-size:13px;margin:14px 0;}
+    .sa-docmeta span{color:var(--muted);}
+    .sa-doctable{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px;}
+    .sa-doctable th{background:var(--paper);text-align:right;padding:8px;font-size:11px;text-transform:uppercase;letter-spacing:.3px;color:var(--muted);border-bottom:1px solid var(--line);}
+    .sa-doctable td{text-align:right;padding:8px;border-bottom:1px solid var(--line);}
+    .sa-doctable th:nth-child(2),.sa-doctable td.l{text-align:left;}
+    .sa-doctable tfoot td{font-weight:700;border-bottom:none;border-top:2px solid var(--ink);}
+    .sa-doctable td.r{text-align:right;}
+    .sa-docsign{display:flex;justify-content:space-between;margin-top:30px;font-size:12px;color:var(--muted);}
+    .sa-docactions{display:flex;gap:10px;margin-top:24px;}
+    .sa-docactions .sa-primary,.sa-docactions .sa-ghost{margin-top:0;width:auto;flex:1;}
+
+    .sa-toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:var(--ink);color:#fff;padding:11px 20px;border-radius:11px;font-size:13px;font-weight:500;box-shadow:0 8px 24px rgba(0,0,0,.25);z-index:60;animation:rise .25s ease;}
+    .sa-gear{border:1px solid var(--line);background:var(--paper);border-radius:11px;width:44px;height:44px;font-size:18px;cursor:pointer;line-height:1;}
+    .sa-gear:hover{border-color:var(--accent);}
+    .sa-settings{background:#fff;width:100%;max-width:460px;border-radius:14px;padding:26px;box-shadow:0 20px 60px rgba(0,0,0,.3);position:relative;}
+    .sa-settings .sa-primary{margin-top:14px;}
+    .sa-loading{padding:60px;text-align:center;color:var(--muted);}
+
+    .sa-period{max-width:420px;}
+    .sa-kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;}
+    @media(max-width:640px){.sa-kpis{grid-template-columns:repeat(2,1fr);}}
+    .sa-kpi{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:14px 16px;box-shadow:0 1px 2px rgba(20,26,40,.04);}
+    .sa-kpilabel{font-size:11px;text-transform:uppercase;letter-spacing:.5px;color:var(--muted);font-weight:600;}
+    .sa-kpival{font-family:'JetBrains Mono',monospace;font-variant-numeric:tabular-nums;font-size:22px;font-weight:600;margin-top:6px;}
+    .sa-kpival span{font-size:12px;color:var(--muted);font-weight:500;}
+    .sa-kpival.accent{color:var(--accent);}
+    .sa-kpival.red{color:var(--red);}
+
+    .sa-bars{display:flex;align-items:flex-end;gap:6px;height:170px;padding-top:18px;}
+    .sa-barcol{flex:1;display:flex;flex-direction:column;align-items:center;height:100%;min-width:0;}
+    .sa-barwrap{flex:1;width:100%;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;position:relative;}
+    .sa-bar{width:64%;max-width:34px;background:var(--accent);border-radius:6px 6px 0 0;transition:height .3s ease;}
+    .sa-barcol:hover .sa-bar{background:var(--accent2);}
+    .sa-barval{font-family:'JetBrains Mono',monospace;font-size:9px;color:var(--muted);margin-bottom:3px;opacity:0;transition:opacity .15s;}
+    .sa-barcol:hover .sa-barval{opacity:1;}
+    .sa-barlabel{font-size:10px;color:var(--muted);margin-top:6px;font-family:'JetBrains Mono',monospace;white-space:nowrap;}
+
+    .sa-hint{font-size:12px;color:var(--muted);margin-top:14px;line-height:1.5;border-top:1px solid var(--line);padding-top:12px;}
+    .sa-spin{width:14px;height:14px;border:2px solid rgba(255,255,255,.4);border-top-color:#fff;border-radius:50%;display:inline-block;animation:spin .7s linear infinite;}
+    .sa-fade{animation:fade .3s ease;}
+
+    @keyframes spin{to{transform:rotate(360deg);}}
+    @keyframes fade{from{opacity:0;}to{opacity:1;}}
+    @keyframes rise{from{opacity:0;transform:translate(-50%,10px);}to{opacity:1;transform:translate(-50%,0);}}
+    @keyframes pulse{0%,100%{opacity:.5;}50%{opacity:1;}}
+    @media(prefers-reduced-motion:reduce){.sa-root *{animation:none!important;}}
+
+    @media print{
+      body *{visibility:hidden;}
+      .print-area,.print-area *{visibility:visible;}
+      .print-area{position:absolute;left:0;top:0;width:100%;box-shadow:none;border-radius:0;}
+      .no-print{display:none!important;}
+      .sa-overlay{position:static;background:none;padding:0;}
+    }
+    `}</style>
+  );
+}
+
+
+ReactDOM.createRoot(document.getElementById("root")).render(<WarehouseApp />);
+
+</script>
+</body>
+</html>
